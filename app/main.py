@@ -24,6 +24,7 @@ CONFIG = TrainerConfig(
     n_batches=int(os.getenv("TRAIN_N_BATCHES", str(N_BATCHES))),
     seed=int(os.getenv("TRAIN_SEED", str(SEED))),
     claim_lease_ms=int(os.getenv("TRAIN_CLAIM_LEASE_MS", "5000")),
+    max_seal_span=int(os.getenv("TRAIN_MAX_SEAL_SPAN", "100000")),
 )
 
 trainer = Trainer(CONFIG)
@@ -67,6 +68,45 @@ class PredictRequest(BaseModel):
     )
 
 
+class ReadingItem(BaseModel):
+    index: int = Field(
+        ..., description="Zero-based sample number of this amplitude reading"
+    )
+    value: float = Field(..., description="Amplitude reading")
+
+
+class IngestRequest(BaseModel):
+    worker_id: str = Field(..., min_length=1, description="Recorder/operator id")
+    readings: List[ReadingItem] = Field(
+        ..., min_length=1, description="Readings, any order within the segment"
+    )
+    corrections: bool = Field(
+        False,
+        description=(
+            "Treat readings as corrections: the index must already exist in "
+            "the current unsealed segment"
+        ),
+    )
+
+
+class SealRequest(BaseModel):
+    cutoff: int = Field(
+        ..., ge=0, description="Sample number to advance the cutoff to"
+    )
+    simulate_failure: bool = Field(
+        False,
+        description=(
+            "Testing hook: make grouping fail so the cutoff and batch list "
+            "stay unchanged and the segment is re-opened"
+        ),
+    )
+    grouping_delay_ms: int = Field(
+        0,
+        ge=0,
+        description="Grouping delay; readings beyond the cutoff keep arriving",
+    )
+
+
 # --------------------------------------------------------------------- routes
 @app.get("/health")
 async def health() -> dict:
@@ -82,6 +122,7 @@ async def config() -> dict:
         "n_batches": CONFIG.n_batches,
         "seed": CONFIG.seed,
         "claim_lease_ms": CONFIG.claim_lease_ms,
+        "max_seal_span": CONFIG.max_seal_span,
         "max_staleness": MAX_STALENESS,
         "max_recompute_allowance": MAX_RECOMPUTE_ALLOWANCE,
     }
@@ -90,6 +131,7 @@ async def config() -> dict:
 @app.get("/dataset/info")
 async def dataset_info() -> dict:
     ds = trainer.dataset
+    stream = await trainer.stream_status()
     return {
         "n_samples": int(len(ds.amplitude)),
         "n_batches": len(ds.batches),
@@ -99,6 +141,8 @@ async def dataset_info() -> dict:
         "batch_sizes": [b.size for b in ds.batches],
         "last_window": [float(v) for v in ds.last_window],
         "preview_amplitude": [float(v) for v in ds.amplitude[:12]],
+        "stream_batches": len(stream["stream_batches"]),
+        "stream_cutoff": stream["cutoff"],
     }
 
 
@@ -169,6 +213,28 @@ async def events(limit: int = Query(100, ge=1, le=400)) -> dict:
     return {"events": await trainer.events(limit)}
 
 
+@app.post("/readings")
+async def ingest_readings(req: IngestRequest) -> dict:
+    pairs = [(item.index, item.value) for item in req.readings]
+    return await trainer.ingest_readings(
+        worker_id=req.worker_id, readings=pairs, corrections=req.corrections
+    )
+
+
+@app.get("/stream")
+async def stream() -> dict:
+    return await trainer.stream_status()
+
+
+@app.post("/seal")
+async def seal(req: SealRequest) -> dict:
+    return await trainer.seal(
+        cutoff=req.cutoff,
+        simulate_failure=req.simulate_failure,
+        grouping_delay_ms=req.grouping_delay_ms,
+    )
+
+
 @app.post("/predict")
 async def predict(req: PredictRequest) -> dict:
     try:
@@ -177,6 +243,17 @@ async def predict(req: PredictRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+class ResetRequest(BaseModel):
+    drop_stream: bool = Field(
+        False,
+        description=(
+            "Also drop stored readings, the cutoff and stream batches. "
+            "Default keeps them so sealed batches can be trained again."
+        ),
+    )
+
+
 @app.post("/admin/reset")
-async def reset() -> dict:
-    return await trainer.reset()
+async def reset(req: Optional[ResetRequest] = None) -> dict:
+    # Optional body keeps the old bare POST working.
+    return await trainer.reset(drop_stream=bool(req and req.drop_stream))

@@ -12,4 +12,5 @@ services:
       TRAIN_SEED: "20240607"
       TRAIN_DEFAULT_DELAY_MS: "0"
       TRAIN_CLAIM_LEASE_MS: "5000"
+      TRAIN_MAX_SEAL_SPAN: "100000"
     restart: unless-stopped

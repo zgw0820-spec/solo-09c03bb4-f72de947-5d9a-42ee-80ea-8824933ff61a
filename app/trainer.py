@@ -24,16 +24,18 @@ happens *outside* the lock so that other workers keep making progress.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .data import Batch, Dataset, build_dataset
 from .model import mse_gradient, mse_loss
+from .stream import SealPlan, plan_seal
 
 MAX_STALENESS = 1
 MAX_RECOMPUTE_ALLOWANCE = 1
@@ -56,6 +58,7 @@ class TrainerConfig:
     n_batches: int = 36
     seed: int = 20240607
     claim_lease_ms: int = 5000
+    max_seal_span: int = 100_000
 
     def validate(self) -> None:
         if self.learning_rate <= 0:
@@ -64,6 +67,8 @@ class TrainerConfig:
             raise ValueError("default_batch_delay_ms must be >= 0")
         if self.claim_lease_ms <= 0:
             raise ValueError("claim_lease_ms must be positive")
+        if self.max_seal_span <= 0:
+            raise ValueError("max_seal_span must be positive")
 
 
 @dataclass
@@ -120,6 +125,30 @@ class RecomputeState:
         }
 
 
+@dataclass
+class SealingState:
+    """A cutoff segment that is currently being grouped (lock released)."""
+
+    previous_cutoff: int
+    cutoff: int
+    started_at: float = field(default_factory=time.time)
+    simulate_failure: bool = False
+    grouping_delay_ms: int = 0
+
+    def snapshot(self) -> dict:
+        return {
+            "previous_cutoff": self.previous_cutoff,
+            "cutoff": self.cutoff,
+            "started_at": self.started_at,
+            "simulate_failure": self.simulate_failure,
+            "grouping_delay_ms": self.grouping_delay_ms,
+            "segment": {
+                "start": self.previous_cutoff + 1,
+                "end": self.cutoff,
+            },
+        }
+
+
 class Trainer:
     """Async SGD trainer with bounded-staleness updates for 2 workers."""
 
@@ -131,23 +160,43 @@ class Trainer:
             n_batches=self.config.n_batches,
             seed=self.config.seed,
         )
+        # Built-in batches plus stream batches sealed later.  ``_batches`` is
+        # the single source of truth for /batches, /claim, /submit and reset.
+        self._batches: List[Batch] = list(self.dataset.batches)
         self._batch_cache: Dict[str, Batch] = {
-            b.batch_id: b for b in self.dataset.batches
+            b.batch_id: b for b in self._batches
         }
+        # ---------------------------------------------------- stream state
+        # Readings are kept forever: sealed samples may still be used as lag
+        # features by a later segment.
+        self._readings: Dict[int, float] = {}
+        self._cutoff: int = -1  # last successfully sealed sample number
+        self._sealed_ranges: List[Tuple[int, int]] = []
+        self._seal_results: Dict[int, dict] = {}
+        self._stream_batches: List[str] = []
+        self._seal_meta: Dict[str, dict] = {}
+        self._sealing: Optional[SealingState] = None
         self._lock = asyncio.Lock()
         self._reset_unlocked()
 
     # ------------------------------------------------------------------ state
     def _reset_unlocked(self) -> None:
+        """Reset training state while keeping sealed stream data.
+
+        Sealed readings and their batches survive ``/admin/reset``: the model
+        and every batch's applied/version state start over, so sealed batches
+        can be claimed and trained again (the operator's "replay" workflow).
+        """
+
         self.weights = np.zeros(self.dataset.n_features, dtype=np.float64)
         self.bias = 0.0
         self.version = 0
         self.batch_state: Dict[str, BatchState] = {
-            b.batch_id: BatchState() for b in self.dataset.batches
+            b.batch_id: BatchState() for b in self._batches
         }
         self._jobs: Dict[str, Job] = {}
         self._batch_jobs: Dict[str, List[str]] = {
-            b.batch_id: [] for b in self.dataset.batches
+            b.batch_id: [] for b in self._batches
         }
         self._pending: Dict[str, str] = {}  # batch_id -> reserved job id
         self._pending_expiry: Dict[str, float] = {}  # batch_id -> lease deadline
@@ -155,6 +204,8 @@ class Trainer:
         self._recompute_queue: Deque[str] = deque()
         self._recompute_history: List[dict] = []
         self.batch_delays: Dict[str, int] = {}
+        # A seal that was grouping before the reset can no longer commit.
+        self._sealing = None
         self._events: Deque[dict] = deque(maxlen=MAX_EVENTS)
         self.stats = {
             "claims": 0,
@@ -167,15 +218,50 @@ class Trainer:
             "leases_expired": 0,
             "recomputes_scheduled": 0,
             "recomputes_completed": 0,
+            "readings_accepted": 0,
+            "readings_rejected": 0,
+            "seals_succeeded": 0,
+            "seals_failed": 0,
+            "seals_advanced_only": 0,
         }
+        self._rebuild_training_data_unlocked()
+
+    def _rebuild_training_data_unlocked(self) -> None:
+        """Combine built-in samples with every sealed stream batch."""
+
+        xs = [self.dataset.X]
+        ys = [self.dataset.y]
+        for batch_id in self._stream_batches:
+            batch = self._batch_cache[batch_id]
+            xs.append(batch.X)
+            ys.append(batch.y)
+        self._train_X = np.ascontiguousarray(np.concatenate(xs, axis=0))
+        self._train_y = np.ascontiguousarray(np.concatenate(ys, axis=0))
 
     def _log(self, event: str, **fields) -> None:
         self._events.append({"t": time.time(), "event": event, **fields})
 
-    async def reset(self) -> dict:
+    async def reset(self, drop_stream: bool = False) -> dict:
+        """Reset model/training state.
+
+        By default sealed readings and stream batches are kept, so their
+        batches can be claimed and trained again.  ``drop_stream=True`` also
+        wipes the recorder buffer, cutoff and stream batches (demo / tests).
+        """
+
         async with self._lock:
+            if drop_stream:
+                for batch_id in self._stream_batches:
+                    self._batch_cache.pop(batch_id, None)
+                self._batches = list(self.dataset.batches)
+                self._stream_batches = []
+                self._seal_meta = {}
+                self._readings = {}
+                self._cutoff = -1
+                self._sealed_ranges = []
+                self._seal_results = {}
             self._reset_unlocked()
-            self._log("reset")
+            self._log("reset", drop_stream=drop_stream)
             return self.model_snapshot_unlocked()
 
     async def model_snapshot(self) -> dict:
@@ -193,9 +279,9 @@ class Trainer:
             "applied_batches": sum(
                 1 for s in self.batch_state.values() if s.applied
             ),
-            "total_batches": len(self.dataset.batches),
+            "total_batches": len(self._batches),
             "training_mse": mse_loss(
-                self.dataset.X, self.dataset.y, self.weights, self.bias
+                self._train_X, self._train_y, self.weights, self.bias
             ),
             "stats": dict(self.stats),
         }
@@ -203,9 +289,10 @@ class Trainer:
     def batch_summary_unlocked(self, batch_id: str) -> dict:
         state = self.batch_state[batch_id]
         expires = self._pending_expiry.get(batch_id)
-        return {
+        summary = {
             "batch_id": batch_id,
             "size": self._batch_cache[batch_id].size,
+            "source": "stream" if batch_id in self._stream_batches else "builtin",
             "applied": state.applied,
             "computed_version": state.computed_version,
             "update_step": state.update_step,
@@ -219,12 +306,16 @@ class Trainer:
             ),
             "recompute": self._recompute_status_for(batch_id),
         }
+        seal = self._seal_meta.get(batch_id)
+        if seal is not None:
+            summary["seal"] = dict(seal)
+        return summary
 
     async def batches(self) -> List[dict]:
         async with self._lock:
             return [
                 self.batch_summary_unlocked(b.batch_id)
-                for b in self.dataset.batches
+                for b in self._batches
             ]
 
     async def state(self) -> dict:
@@ -233,8 +324,9 @@ class Trainer:
                 "model": self.model_snapshot_unlocked(),
                 "batches": [
                     self.batch_summary_unlocked(b.batch_id)
-                    for b in self.dataset.batches
+                    for b in self._batches
                 ],
+                "stream": self._stream_snapshot_unlocked(),
                 "recompute": self._recompute_snapshot_unlocked(),
             }
 
@@ -279,6 +371,338 @@ class Trainer:
     async def batch_delays_snapshot(self) -> Dict[str, int]:
         async with self._lock:
             return dict(self.batch_delays)
+
+    # -------------------------------------------------------------- streaming
+    def _stream_snapshot_unlocked(self) -> dict:
+        pending_indices = self._pending_indices_unlocked()
+        return {
+            "cutoff": self._cutoff,
+            "sealed_ranges": [list(r) for r in self._sealed_ranges],
+            "stored_readings": len(self._readings),
+            "pending_segment_readings": len(pending_indices),
+            "pending_segment": (
+                None
+                if not pending_indices
+                else {
+                    "start": self._cutoff + 1,
+                    "end": max(pending_indices),
+                    "indices": pending_indices,
+                }
+            ),
+            "sealing": (
+                None if self._sealing is None else self._sealing.snapshot()
+            ),
+            "stream_batches": list(self._stream_batches),
+            "seal_results": {
+                str(k): v for k, v in sorted(self._seal_results.items())
+            },
+        }
+
+    def _pending_indices_unlocked(self) -> List[int]:
+        return sorted(i for i in self._readings if i > self._cutoff)
+
+    async def stream_status(self) -> dict:
+        async with self._lock:
+            return self._stream_snapshot_unlocked()
+
+    async def ingest_readings(
+        self,
+        worker_id: str,
+        readings: List[Tuple[int, float]],
+        corrections: bool = False,
+    ) -> dict:
+        """Accept out-of-order readings for the current unsealed segment.
+
+        Readings at or below the last successful cutoff are rejected (sealed).
+        While a seal of the segment is being grouped, further readings *within
+        that segment* are temporarily rejected, but readings *beyond* the
+        cutoff being sealed keep being accepted.  A failed seal re-opens the
+        segment, so those readings can be re-sent.
+        """
+
+        accepted: List[dict] = []
+        rejected: List[dict] = []
+
+        async with self._lock:
+            for index, value in readings:
+                if index < 0:
+                    rejected.append(
+                        {"index": index, "reason": "invalid_index"}
+                    )
+                    self.stats["readings_rejected"] += 1
+                    continue
+                if not math.isfinite(value):
+                    rejected.append(
+                        {"index": index, "reason": "invalid_value"}
+                    )
+                    self.stats["readings_rejected"] += 1
+                    continue
+
+                sealing = self._sealing
+                if index <= self._cutoff:
+                    rejected.append(
+                        {
+                            "index": index,
+                            "reason": "already_sealed",
+                            "cutoff": self._cutoff,
+                        }
+                    )
+                    self.stats["readings_rejected"] += 1
+                    continue
+                if sealing is not None and index <= sealing.cutoff:
+                    rejected.append(
+                        {
+                            "index": index,
+                            "reason": "sealing_in_progress",
+                            "seal_cutoff": sealing.cutoff,
+                            "retry_after_seal": True,
+                        }
+                    )
+                    self.stats["readings_rejected"] += 1
+                    continue
+                if corrections and index not in self._readings:
+                    rejected.append(
+                        {
+                            "index": index,
+                            "reason": "unknown_reading",
+                            "hint": "submit a normal reading first",
+                        }
+                    )
+                    self.stats["readings_rejected"] += 1
+                    continue
+
+                previous = self._readings.get(index)
+                self._readings[index] = float(value)
+                self.stats["readings_accepted"] += 1
+                accepted.append(
+                    {
+                        "index": index,
+                        "value": float(value),
+                        "mode": "correction" if corrections else "reading",
+                        "replaced": previous is not None,
+                        "previous_value": (
+                            None if previous is None else float(previous)
+                        ),
+                    }
+                )
+
+            self._log(
+                "readings_ingested",
+                worker=worker_id,
+                corrections=corrections,
+                accepted=len(accepted),
+                rejected=len(rejected),
+            )
+            return {
+                "status": "accepted" if accepted else "rejected",
+                "accepted": accepted,
+                "rejected": rejected,
+                "accepted_count": len(accepted),
+                "rejected_count": len(rejected),
+                "cutoff": self._cutoff,
+                "sealing": (
+                    None if self._sealing is None else self._sealing.snapshot()
+                ),
+                "pending_segment_readings": len(
+                    self._pending_indices_unlocked()
+                ),
+            }
+
+    async def seal(
+        self,
+        cutoff: int,
+        simulate_failure: bool = False,
+        grouping_delay_ms: int = 0,
+    ) -> dict:
+        """Group ``(previous_cutoff, cutoff]`` and commit one stream batch.
+
+        The grouping itself runs outside the lock so that readings beyond the
+        cutoff, claims and submits keep flowing.  Only on success is the new
+        batch appended to the batch list and the cutoff advanced.  Repeated
+        requests for an already successful cutoff return the original result.
+        """
+
+        if cutoff < 0:
+            return {"status": "rejected", "reason": "invalid_cutoff"}
+        if grouping_delay_ms < 0:
+            return {"status": "rejected", "reason": "negative_delay"}
+
+        async with self._lock:
+            previous = self._cutoff
+            if cutoff in self._seal_results and cutoff <= previous:
+                # Re-sending an already successful cutoff returns the original
+                # result unchanged (plus an explicit replay marker).
+                self._log("seal_replayed", cutoff=cutoff)
+                return {**self._seal_results[cutoff], "replayed": True}
+            if cutoff < previous:
+                return {
+                    "status": "rejected",
+                    "reason": "cutoff_moved_backwards",
+                    "requested_cutoff": cutoff,
+                    "current_cutoff": previous,
+                }
+            if cutoff == previous:
+                return {
+                    "status": "rejected",
+                    "reason": "cutoff_not_advanced",
+                    "current_cutoff": previous,
+                }
+            if cutoff - previous > self.config.max_seal_span:
+                return {
+                    "status": "rejected",
+                    "reason": "cutoff_span_too_large",
+                    "current_cutoff": previous,
+                    "requested_cutoff": cutoff,
+                    "max_seal_span": self.config.max_seal_span,
+                }
+            if self._sealing is not None:
+                active = self._sealing
+                return {
+                    "status": "seal_in_progress",
+                    "reason": "another_seal_is_grouping",
+                    "requested_cutoff": cutoff,
+                    "sealing": active.snapshot(),
+                }
+
+            readings_snapshot = dict(self._readings)
+            mean = float(self.dataset.mean_amplitude)
+            state = SealingState(
+                previous_cutoff=previous,
+                cutoff=cutoff,
+                simulate_failure=simulate_failure,
+                grouping_delay_ms=int(grouping_delay_ms),
+            )
+            self._sealing = state
+            self._log(
+                "seal_started",
+                previous_cutoff=previous,
+                cutoff=cutoff,
+                simulate_failure=simulate_failure,
+            )
+
+        # Grouping happens outside the lock; new readings > cutoff are still
+        # accepted, and old batches keep being claimed / submitted.
+        try:
+            if grouping_delay_ms:
+                await asyncio.sleep(grouping_delay_ms / 1000.0)
+            plan = plan_seal(readings_snapshot, previous, cutoff, mean)
+        except Exception as exc:  # never leave the segment stuck sealing
+            async with self._lock:
+                if self._sealing is state:
+                    self._sealing = None
+                self.stats["seals_failed"] += 1
+                self._log(
+                    "seal_failed",
+                    previous_cutoff=previous,
+                    cutoff=cutoff,
+                    reason="grouping_error",
+                    error=repr(exc),
+                )
+                return {
+                    "status": "seal_failed",
+                    "reason": "grouping_error",
+                    "error": repr(exc),
+                    "cutoff": self._cutoff,
+                    "previous_cutoff": previous,
+                    "segment": {"start": previous + 1, "end": cutoff},
+                    "batch_created": None,
+                    "batches": list(self._stream_batches),
+                    "segment_reopened": True,
+                }
+        if simulate_failure:
+            plan = None  # discard the group; cutoff and batches stay put
+
+        async with self._lock:
+            if self._sealing is not state:
+                self._log(
+                    "seal_aborted", cutoff=cutoff, reason="state_reset"
+                )
+                return {
+                    "status": "seal_aborted",
+                    "reason": "trainer_state_was_reset",
+                    "previous_cutoff": previous,
+                    "current_cutoff": self._cutoff,
+                }
+
+            if plan is None:
+                self._sealing = None
+                self.stats["seals_failed"] += 1
+                self._log(
+                    "seal_failed",
+                    previous_cutoff=previous,
+                    cutoff=cutoff,
+                    reason="simulated_grouping_failure",
+                )
+                return {
+                    "status": "seal_failed",
+                    "reason": "simulated_grouping_failure",
+                    "cutoff": self._cutoff,
+                    "previous_cutoff": previous,
+                    "segment": {"start": previous + 1, "end": cutoff},
+                    "batch_created": None,
+                    "batches": list(self._stream_batches),
+                    "segment_reopened": True,
+                    "hint": (
+                        "the cutoff and batch list are unchanged; the readings "
+                        "in this segment are accepted again"
+                    ),
+                }
+
+            result = self._commit_seal_unlocked(plan)
+            return result
+
+    def _commit_seal_unlocked(self, plan: SealPlan) -> dict:
+        previous = plan.previous_cutoff
+        cutoff = plan.cutoff
+        batch_id: Optional[str] = None
+        if plan.n_samples:
+            batch_id = f"seal-{cutoff:06d}"
+            if batch_id in self._batch_cache:
+                # Deterministic-id safety net; should not happen because the
+                # cutoff is monotonic.
+                batch_id = f"seal-{cutoff:06d}-{uuid.uuid4().hex[:6]}"
+            batch = Batch(batch_id=batch_id, X=plan.X, y=plan.y)
+            self._batches.append(batch)
+            self._batch_cache[batch_id] = batch
+            self.batch_state[batch_id] = BatchState()
+            self._batch_jobs[batch_id] = []
+            self._stream_batches.append(batch_id)
+            self._seal_meta[batch_id] = {
+                "previous_cutoff": previous,
+                "cutoff": cutoff,
+                "target_sample_numbers": list(plan.targets),
+                "skipped": list(plan.skipped),
+            }
+            self.stats["seals_succeeded"] += 1
+        else:
+            self.stats["seals_advanced_only"] += 1
+
+        self._cutoff = cutoff
+        self._sealed_ranges.append((previous + 1, cutoff))
+        self._sealing = None
+        if plan.n_samples:
+            self._rebuild_training_data_unlocked()
+
+        result = {
+            "status": "sealed" if batch_id else "advanced",
+            "batch_id": batch_id,
+            "batch_size": plan.n_samples,
+            "previous_cutoff": previous,
+            "cutoff": cutoff,
+            "target_sample_numbers": list(plan.targets),
+            "skipped": list(plan.skipped),
+            "stream_batches": list(self._stream_batches),
+            "model_version": self.version,
+        }
+        self._seal_results[cutoff] = dict(result)
+        self._log(
+            "seal_committed",
+            previous_cutoff=previous,
+            cutoff=cutoff,
+            batch_id=batch_id,
+            batch_size=plan.n_samples,
+        )
+        return result
 
     # ------------------------------------------------------------ claim lease
     def _expire_pending_unlocked(self, batch_id: Optional[str] = None) -> None:
@@ -810,7 +1234,7 @@ class Trainer:
             "bias": float(self.bias),
             "loss_at_compute": job.loss,
             "training_mse": mse_loss(
-                self.dataset.X, self.dataset.y, self.weights, self.bias
+                self._train_X, self._train_y, self.weights, self.bias
             ),
             "recompute_resolved": resolves_recompute,
             "recompute": self._recompute_snapshot_unlocked(),

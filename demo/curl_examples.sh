@@ -6,8 +6,9 @@ set -euo pipefail
 API="${PUMP_API:-http://localhost:8000}"
 pp() { python3 -m json.tool; }
 
-echo "# 0. Reset to a fresh model"
-curl -s -X POST "$API/admin/reset" | pp
+echo "# 0. Reset to a fresh model (drop_stream also clears earlier seals)"
+curl -s -X POST "$API/admin/reset" -H 'content-type: application/json' \
+  -d '{"drop_stream":true}' | pp
 
 echo "# 1. Give batch-000 a 400 ms compute delay (simulates a slow worker)"
 curl -s -X POST "$API/batches/batch-000/delay" \

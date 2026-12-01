@@ -68,7 +68,8 @@ async def train_batch(client, worker: str, batch_id: str) -> dict:
 
 async def main() -> None:
     async with httpx.AsyncClient(timeout=30.0) as client:
-        await call(client, "POST", "/admin/reset")
+        # drop_stream keeps this scenario independent of any earlier seals.
+        await call(client, "POST", "/admin/reset", json={"drop_stream": True})
         show("dataset", await call(client, "GET", "/dataset/info"))
         show("initial model", await call(client, "GET", "/model"))
 

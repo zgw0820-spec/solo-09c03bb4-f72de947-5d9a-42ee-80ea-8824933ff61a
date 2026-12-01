@@ -106,3 +106,99 @@ def test_resubmit_returns_original_step(client):
     assert second["status"] == "already_applied"
     assert second["update_step"] == first["update_step"]
     assert second["repeated"] is True
+
+
+def _readings(start, end):
+    return [{"index": i, "value": 1.0 + 0.01 * i} for i in range(start, end)]
+
+
+def test_stream_ingest_seal_then_train(client):
+    r = client.post(
+        "/readings", json={"worker_id": "rec", "readings": _readings(0, 8)}
+    ).json()
+    assert r["status"] == "accepted"
+    assert r["accepted_count"] == 8
+
+    sealed = client.post("/seal", json={"cutoff": 7}).json()
+    assert sealed["status"] == "sealed"
+    assert sealed["batch_id"] == "seal-000007"
+    assert sealed["target_sample_numbers"] == [3, 4, 5, 6, 7]
+
+    batches = client.get("/batches").json()["batches"]
+    assert sealed["batch_id"] in [b["batch_id"] for b in batches]
+
+    c = client.post(
+        "/claim", json={"worker_id": "w", "batch_id": sealed["batch_id"]}
+    ).json()
+    assert c["status"] == "claimed"
+    r = client.post(
+        "/submit", json={"worker_id": "w", "job_id": c["job_id"]}
+    ).json()
+    assert r["status"] == "applied"
+
+
+def test_stream_invalid_reading_and_status(client):
+    r = client.post(
+        "/readings",
+        json={
+            "worker_id": "rec",
+            "readings": [
+                {"index": -1, "value": 1.0},
+                {"index": 2, "value": 1.02},
+            ],
+        },
+    ).json()
+    assert r["rejected"][0]["reason"] == "invalid_index"
+    assert r["accepted_count"] == 1
+    st = client.get("/stream").json()
+    assert st["cutoff"] == -1
+    assert st["pending_segment"]["indices"] == [2]
+
+
+def test_stream_seal_requires_readings_field(client):
+    resp = client.post("/readings", json={"worker_id": "rec", "readings": []})
+    assert resp.status_code == 422
+
+
+def test_stream_seal_failure_returns_unchanged_state(client):
+    client.post(
+        "/readings", json={"worker_id": "rec", "readings": _readings(0, 6)}
+    )
+    out = client.post(
+        "/seal", json={"cutoff": 5, "simulate_failure": True}
+    ).json()
+    assert out["status"] == "seal_failed"
+    assert out["cutoff"] == -1
+    assert out["batch_created"] is None
+    st = client.get("/stream").json()
+    assert st["stream_batches"] == []
+    assert st["cutoff"] == -1
+
+
+def test_stream_replay_successful_seal(client):
+    client.post(
+        "/readings", json={"worker_id": "rec", "readings": _readings(0, 6)}
+    )
+    first = client.post("/seal", json={"cutoff": 5}).json()
+    again = client.post("/seal", json={"cutoff": 5}).json()
+    assert again["status"] == first["status"] == "sealed"
+    assert again["replayed"] is True
+    assert again["batch_id"] == first["batch_id"]
+
+
+def test_reset_keeps_stream_batches_claimable(client):
+    client.post(
+        "/readings", json={"worker_id": "rec", "readings": _readings(0, 6)}
+    )
+    sealed = client.post("/seal", json={"cutoff": 5}).json()
+    c = client.post(
+        "/claim", json={"worker_id": "w", "batch_id": sealed["batch_id"]}
+    ).json()
+    client.post("/submit", json={"worker_id": "w", "job_id": c["job_id"]})
+    client.post("/admin/reset")
+    detail = client.get(f"/batches/{sealed['batch_id']}").json()
+    assert detail["applied"] is False
+    c2 = client.post(
+        "/claim", json={"worker_id": "w", "batch_id": sealed["batch_id"]}
+    ).json()
+    assert c2["status"] == "claimed"
