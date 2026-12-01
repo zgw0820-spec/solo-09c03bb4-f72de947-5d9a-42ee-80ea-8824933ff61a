@@ -1,0 +1,15 @@
+services:
+  pump-trainer:
+    build: .
+    image: pump-vibration-trainer:latest
+    container_name: pump-trainer
+    ports:
+      - "8000:8000"
+    environment:
+      TRAIN_LR: "0.1"
+      TRAIN_N_SAMPLES: "360"
+      TRAIN_N_BATCHES: "36"
+      TRAIN_SEED: "20240607"
+      TRAIN_DEFAULT_DELAY_MS: "0"
+      TRAIN_CLAIM_LEASE_MS: "5000"
+    restart: unless-stopped
